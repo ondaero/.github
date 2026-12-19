@@ -1,0 +1,189 @@
+# Shared, dependency-free Release Notes guard for the Ondaero organization.
+# No release, asset, repository, or account writes. Scheduled audit also covers
+# release events suppressed by GITHUB_TOKEN and older tags without this workflow.
+name: Release Notes Check
+
+on:
+  release:
+    types: [published, edited]
+  schedule:
+    - cron: '17 3 * * *'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/release-notes-check.yml'
+  workflow_dispatch:
+    inputs:
+      notes:
+        description: 'Release notes to check before publishing (leave blank to audit releases)'
+        type: string
+        required: false
+        default: ''
+      release_tag:
+        description: 'Check a specific existing release or draft by tag'
+        type: string
+        required: false
+        default: ''
+  workflow_call:
+    inputs:
+      notes:
+        type: string
+        required: false
+        default: ''
+      release_tag:
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Validate release notes and run self-tests
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHECK_NOTES: ${{ inputs.notes }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          import urllib.parse
+          import urllib.request
+          from pathlib import Path
+          
+          # Conservative guard, not an implementation of GitHub's complete Markdown parser.
+          # Keep line breaks so diagnostics refer to the release notes' original line numbers.
+          HANDLE = r"[A-Za-z0-9][A-Za-z0-9-]{0,38}(?:/[A-Za-z0-9][A-Za-z0-9_-]*)?"
+          MENTION = re.compile(r"(?<![\w@/])@(" + HANDLE + r")(?![\w/-])")
+          ALLOW = re.compile(r"(?m)^[ \t]*<!--[ \t]*release-notes-allow:[ \t]+(@"
+                             + HANDLE + r"(?:[ \t]+@" + HANDLE + r")*)[ \t]*-->[ \t]*$")
+          FENCE = re.compile(r"^\s*([~\x60]{3,})(.*)$")
+          INLINE_CODE = re.compile(r"(?<!\x60)(\x60+)(?!\x60).*?(?<!\x60)\1(?!\x60)", re.S)
+          HTML_CODE = re.compile(r"<(pre|code)\b[^>]*>.*?</\1\s*>", re.I | re.S)
+          
+          def blank(text):
+              return "".join(c if c in "\r\n" else " " for c in text)
+          
+          def mask_fences(text):
+              result = []
+              fence = None
+              for line in text.splitlines(keepends=True):
+                  content = re.sub(r"^(?:[ \t]*>[ \t]?)+", "", line).rstrip("\r\n")
+                  content = re.sub(r"^[ \t]*(?:[-+*]|\d+[.)])[ \t]+", "", content, count=1)
+                  match = FENCE.match(content)
+                  run = match.group(1) if match else ""
+                  single_kind = run and len(set(run)) == 1
+                  if fence:
+                      result.append(blank(line))
+                      if single_kind and run[0] == fence[0] and len(run) >= len(fence) and not match.group(2).strip():
+                          fence = None
+                  elif single_kind and not (run[0] == "\x60" and "\x60" in match.group(2)):
+                      fence = run
+                      result.append(blank(line))
+                  else:
+                      result.append(line)
+              return "".join(result)
+          
+          def find_mentions(text):
+              text = mask_fences(text or "")
+              text = HTML_CODE.sub(lambda m: blank(m.group()), text)
+              text = INLINE_CODE.sub(lambda m: blank(m.group()), text)
+              # Deliberate credits are allowed only via an explicit full-line Markdown comment.
+              allowed = set()
+              for match in ALLOW.finditer(text):
+                  allowed.update(value[1:].casefold() for value in match.group(1).split())
+              text = re.sub(r"<!--.*?-->", lambda m: blank(m.group()), text, flags=re.S)
+              text = re.sub(r"<[^>\r\n]*>", lambda m: blank(m.group()), text)
+              text = re.sub(r"https?://[^\s<>]+", lambda m: blank(m.group()), text)
+              # Odd numbers of backslashes escape @. Even numbers leave a real @.
+              text = re.sub(r"\\+@", lambda m: blank(m.group()) if len(m.group()) % 2 == 0
+                            else blank(m.group()[:-1]) + "@", text)
+              return [(text.count("\n", 0, match.start()) + 1, match.group(1))
+                      for match in MENTION.finditer(text)
+                      if match.group(1).casefold() not in allowed]
+          
+          def self_test():
+              cases = [
+                  ('Report tomorrow 9:30 #work @pc', ['pc']),
+                  ('"Report tomorrow #work \x60@pc\x60"', []),
+                  ('\x60Report tomorrow #work @pc\x60', []),
+                  ('Отчёт завтра #работа @пк', []),
+                  ('\x60\x60\x60md\n@pc\n\x60\x60\x60\nThanks @real-user', ['real-user']),
+                  ('~~~~\n@pc\n~~~~\n@other', ['other']),
+                  ('> \x60\x60\x60\n> @pc\n> \x60\x60\x60\n@other', ['other']),
+                  ('mail name@example.com or https://example.com/@pc', []),
+                  (r'\@pc and @other', ['other']),
+                  (r'\\@pc', ['pc']),
+                  ('<!-- text @pc -->\n@other', ['other']),
+                  ('<!-- release-notes-allow: @Real @org/team -->\nThanks @real @org/team and @pc', ['pc']),
+                  ('\x60\x60\x60\n<!-- release-notes-allow: @pc -->\n\x60\x60\x60\n@pc', ['pc']),
+                  ('<code>@pc</code>\n<pre>@other</pre>', []),
+                  ('\x60\x60\x60example @pc\x60\x60\x60', []),
+                  ('@pc, @PC and @org/team', ['pc', 'PC', 'org/team']),
+              ]
+              for notes, expected in cases:
+                  actual = [name for _, name in find_mentions(notes)]
+                  if actual != expected:
+                      raise RuntimeError(f"Self-test failed: expected {expected!r}, got {actual!r}")
+              print(f"Release-note validator: {len(cases)} self-tests passed.")
+          
+          def api_get(path):
+              base = os.environ["GITHUB_API_URL"].rstrip("/")
+              request = urllib.request.Request(base + path, headers={
+                  "Accept": "application/vnd.github+json",
+                  "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                  "User-Agent": "ondaero-release-notes-check",
+              })
+              with urllib.request.urlopen(request, timeout=30) as response:
+                  return json.load(response)
+          
+          def main():
+              self_test()
+              if "--self-test" in sys.argv:
+                  return 0
+          
+              repo = os.environ["GITHUB_REPOSITORY"]
+              tag = os.environ.get("RELEASE_TAG", "").strip()
+              notes = os.environ.get("CHECK_NOTES", "")
+              if tag and notes:
+                  print("::error::Choose either release_tag or notes, not both.")
+                  return 1
+              if notes:
+                  releases = [{"tag_name": "(preflight notes)", "body": notes}]
+              elif tag:
+                  releases = [api_get("/repos/" + repo + "/releases/tags/" + urllib.parse.quote(tag, safe=""))]
+              elif os.environ.get("GITHUB_EVENT_NAME") == "release":
+                  release = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))["release"]
+                  releases = [release]
+              else:
+                  releases = []
+                  page = 1
+                  while True:
+                      batch = api_get(f"/repos/{repo}/releases?per_page=100&page={page}")
+                      releases.extend(item for item in batch if not item.get("draft"))
+                      if len(batch) < 100:
+                          break
+                      page += 1
+          
+              errors = 0
+              for release in releases:
+                  name = json.dumps(release.get("tag_name", "(unknown)"), ensure_ascii=True)
+                  for line, handle in find_mentions(release.get("body") or ""):
+                      errors += 1
+                      print(f"::error::Release {name}, line {line}: unreviewed @{handle}. "
+                            "Wrap literal syntax in backticks or explicitly allow a real contributor "
+                            "using <!-- release-notes-allow: @login --> in the notes.")
+              print(f"Scanned {len(releases)} release(s); {errors} unreviewed mention(s).")
+              return int(bool(errors))
+          
+          if __name__ == "__main__":
+              raise SystemExit(main())
+          PY
